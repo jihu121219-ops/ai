@@ -1232,6 +1232,7 @@ end
 
 local lastDraw, lastDrawKey = 0, nil
 local ghostDrawing = false
+local autoCueTurnKey = nil
 
 track(RunService.Heartbeat:Connect(function()
 	if not alive then
@@ -1249,6 +1250,21 @@ track(RunService.Heartbeat:Connect(function()
 	end
 	if ctx.mine then
 		requestSolve(ctx, "attack") -- 공격 수는 항상 미리 계산
+
+		-- 내 턴의 추천 계산이 최종 완료되면 한 턴에 한 번 자동으로 큐 방향만 맞춤
+		local currentKey = turnKey(ctx)
+		local attackSlot = slotFor(ctx, "attack")
+		local currentAim = readAim(ctx)
+		if attackSlot
+			and attackSlot.final
+			and attackSlot.result
+			and attackSlot.result ~= false
+			and autoCueTurnKey ~= currentKey
+			and not cueMoving
+			and (not currentAim or (currentAim.p or 0) <= 0.01) then
+			autoCueTurnKey = currentKey
+			moveCueToRecommendation()
+		end
 	end
 	if not Cfg.Preview or not ctx.mine then
 		hideGhost()
@@ -1350,8 +1366,8 @@ local SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/d
 local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua"))()
 
 local Window = Fluent:CreateWindow({
-	Title = "당구 궤적 · 수동 큐 조준",
-	SubTitle = "추천 방향만 맞추고 샷은 직접 실행",
+	Title = "당구 궤적 · 자동 큐 조준",
+	SubTitle = "내 턴에 추천 방향 자동 조정 · 샷은 직접 실행",
 	TabWidth = 150,
 	Size = UDim2.fromOffset(560, 460),
 	Acrylic = false,
@@ -1370,12 +1386,6 @@ local function bind(el, field)
 		lastDrawKey = nil
 	end)
 end
-
-Tabs.Preview:AddButton({
-	Title = "추천 방향으로 큐 움직이기",
-	Description = "큐 방향만 부드럽게 맞춥니다. 파워 조절과 샷은 직접 하세요",
-	Callback = moveCueToRecommendation,
-})
 
 bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "내 턴에 공 궤적 표시 (파란색 = 득점 가능 / 빨간색 = 득점 실패)", Default = Cfg.Preview }), "Preview")
 bind(Tabs.Preview:AddToggle("ShowAI", { Title = "AI 추천 궤적", Description = "득점 가능 궤적은 파란색, 실패 궤적은 빨간색으로 표시", Default = Cfg.ShowAI }), "ShowAI")
@@ -1408,4 +1418,4 @@ task.spawn(function()
 	end
 end)
 
-notify("당구 궤적 표시", "파란색은 득점 가능, 빨간색은 득점 실패 궤적입니다")
+notify("당구 궤적 · 자동 큐 조준", "내 턴에 추천 방향으로 큐가 자동 이동합니다. 파워 조절과 샷은 직접 하세요")
