@@ -1,0 +1,1301 @@
+local KEY = "__NeoheeBilliardsAI" 
+local genv = getgenv()
+if type(genv[KEY]) == "function" then
+	pcall(genv[KEY])
+end
+
+local function svc(name)
+	local s = game:GetService(name)
+	return cloneref and cloneref(s) or s
+end
+
+local Players = svc("Players")
+local ReplicatedStorage = svc("ReplicatedStorage")
+local RunService = svc("RunService")
+local HttpService = svc("HttpService")
+
+local LP = Players.LocalPlayer
+local Billiards = ReplicatedStorage:WaitForChild("Billiards")
+local Match = require(Billiards:WaitForChild("Match"))
+local PoolPhysics = require(Billiards:WaitForChild("PoolPhysics"))
+local Stages = require(Billiards:WaitForChild("Stages"))
+local CueMotion = require(Billiards:WaitForChild("CueMotion"))
+local TableEvents = Billiards:WaitForChild("TableEvents")
+local PocketBallEvents = Billiards:WaitForChild("PocketBallEvents")
+
+local MIN_POWER = math.max(CueMotion.MinPower or 0.05, 0.05) + 0.005
+local MAX_SPIN = (CueMotion.MaxSpin or 0.7) - 0.01
+local TAU = math.pi * 2
+
+-- FourBallClient shoot() 업밸류 위치 (디컴파일 업밸류 순서 기준, 런타임에 타입 검증)
+local F_ANGLE, F_UI, F_SPIN_X, F_SPIN_Y, F_SIDE, F_TOP, F_DRAG, F_PENDING = 6, 7, 19, 20, 15, 16, 27, 12
+-- PocketBallClient shoot() 업밸류 위치
+local P_AIM, P_BALLS, P_SPIN, P_SETSPIN = 5, 8, 9, 22
+
+local Cfg = {
+	Preview = true,
+	ShowAI = true,
+	Position = true,
+	UseSpin = true,
+	CpuMs = 6,
+}
+
+local alive = true
+local cleaned = false
+local conns = {}
+local Fluent
+
+local function track(c)
+	conns[#conns + 1] = c
+	return c
+end
+
+local function rand(a, b)
+	return a + math.random() * (b - a)
+end
+
+local function notify(title, content)
+	if Fluent then
+		pcall(Fluent.Notify, Fluent, { Title = title, Content = content, Duration = 4 })
+	end
+end
+
+local function wrapAngle(a)
+	return math.atan2(math.sin(a), math.cos(a))
+end
+
+---------------------------------------------------------------- 게임 내부 접근
+
+local function scanFns(name, srcPart)
+	local out = {}
+	if filtergc then
+		local ok, list = pcall(filtergc, "function", { Name = name })
+		if ok and type(list) == "table" then
+			for _, f in ipairs(list) do
+				local s = debug.info(f, "s")
+				if s and s:find(srcPart, 1, true) then
+					out[#out + 1] = f
+				end
+			end
+			return out
+		end
+	end
+	local n = 0
+	for _, f in ipairs(getgc(false)) do
+		n += 1
+		if n % 3000 == 0 then
+			task.wait()
+		end
+		if type(f) == "function" and islclosure(f) and debug.info(f, "n") == name then
+			local s = debug.info(f, "s")
+			if s and s:find(srcPart, 1, true) then
+				out[#out + 1] = f
+			end
+		end
+	end
+	return out
+end
+
+local function up(fn, i)
+	local ok, v = pcall(debug.getupvalue, fn, i)
+	return ok and v or nil
+end
+
+local four = {}
+local pool = {}
+
+local function matchKey()
+	local k = LP:GetAttribute("BilliardsMatch")
+	return type(k) == "string" and k or nil
+end
+
+local function resolveFour()
+	local want = matchKey()
+	if not want or not TableEvents:FindFirstChild(want) then
+		return nil
+	end
+	if four.key == want and four.fn then
+		return four
+	end
+	for _, f in ipairs(scanFns("shoot", "FourBallClient")) do
+		local rem = up(f, 9)
+		if typeof(rem) == "Instance" and rem.Name == want then
+			local ui = up(f, F_UI)
+			if type(ui) == "table" and rawget(ui, "hintContext") then
+				four = {
+					fn = f,
+					remote = rem,
+					key = want,
+					native = type(up(f, F_ANGLE)) == "number" and type(up(f, F_SPIN_X)) == "number",
+				}
+				return four
+			end
+		end
+	end
+	return nil
+end
+
+local function resolvePool()
+	local want = matchKey()
+	if not want or not PocketBallEvents:FindFirstChild(want) then
+		return nil
+	end
+	if not pool.fn or not pool.shoot then
+		pool.fn = scanFns("goodPots", "PocketBallClient")[1]
+		pool.shoot = scanFns("shoot", "PocketBallClient")[1]
+	end
+	if not pool.fn then
+		return nil
+	end
+	pool.remote = PocketBallEvents:FindFirstChild(want)
+	local aim = pool.shoot and up(pool.shoot, P_AIM)
+	pool.native = type(aim) == "table" and rawget(aim, "sentAt") ~= nil
+	return pool
+end
+
+local function stageRun()
+	local raw = LP:GetAttribute("StageRun")
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local ok, t = pcall(HttpService.JSONDecode, HttpService, raw)
+	return ok and type(t) == "table" and type(t.id) == "number" and t or nil
+end
+
+local function context()
+	local key = matchKey()
+	if not key then
+		return nil
+	end
+	if TableEvents:FindFirstChild(key) and resolveFour() then
+		local st = up(four.fn, 4)
+		local ui = up(four.fn, F_UI)
+		if type(st) ~= "table" or type(st.balls) ~= "table" or #st.balls < 3 or type(ui) ~= "table" then
+			return nil
+		end
+		local mine = st.phase == "playing"
+			and st.turnPlayerId == LP.UserId
+			and not st.moving
+			and not st.striking
+			and not st.opening
+			and (st.winner == nil or st.winner == 0)
+		return { kind = "four", st = st, ui = ui, phys = ui.hintContext.physics, remote = four.remote, mine = mine }
+	end
+	if PocketBallEvents:FindFirstChild(key) and resolvePool() then
+		local st = up(pool.fn, 1)
+		if type(st) ~= "table" or type(st.balls) ~= "table" or #st.balls < 2 then
+			return nil
+		end
+		local mine = st.phase == "playing"
+			and st.turnPlayerId == LP.UserId
+			and (st.busyUntil or 0) <= workspace:GetServerTimeNow()
+			and (st.winner == nil or st.winner == 0)
+		return { kind = "pool", st = st, phys = PoolPhysics, remote = pool.remote, mine = mine }
+	end
+	return nil
+end
+
+-- 게임이 지금 쓰는 내 조준값
+local function readAim(ctx)
+	if ctx.kind == "four" and four.native then
+		local drag = up(four.fn, F_DRAG)
+		local power = (type(drag) == "table" and drag.mode ~= "aim" and tonumber(drag.power)) or 0
+		return {
+			a = up(four.fn, F_ANGLE) or 0,
+			p = power,
+			s = up(four.fn, F_SIDE) or 0,
+			t = up(four.fn, F_TOP) or 0,
+		}
+	elseif ctx.kind == "pool" and pool.native then
+		local aim = up(pool.shoot, P_AIM)
+		local spin = up(pool.shoot, P_SPIN) or {}
+		return {
+			a = aim.angle or 0,
+			p = tonumber(aim.power) or 0,
+			s = spin.side or 0,
+			t = spin.top or 0,
+			cue = aim.cue,
+		}
+	end
+	return nil
+end
+
+---------------------------------------------------------------- 시뮬레이션
+
+local function newFourMatch(st, phys, balls)
+	local m = Match.new(st.threeBall, phys)
+	pcall(m.SetRules, m, st.targetScore, st.finalRule, st.penalty)
+	if type(st.scores) == "table" then
+		m.scores = table.clone(st.scores)
+	end
+	m.turn = st.turn
+	m.balls = {}
+	for i, b in ipairs(balls or st.balls) do
+		local p = b.p or b
+		m.balls[i] = phys.NewBall(i, p.X, p.Z)
+	end
+	return m
+end
+
+local function simFour(st, phys, shot, trace, stage, balls)
+	local m = newFourMatch(st, phys, balls)
+	if not m:Shoot(shot.a, shot.p, shot.s, shot.t, 0) then
+		return nil
+	end
+	local step = phys.Config.Step
+	local n = 0
+	while m.moving and n < 12000 do
+		m:Step(step)
+		if trace and n % 2 == 0 then
+			trace(m.balls)
+		end
+		n += 1
+	end
+	if trace then
+		trace(m.balls)
+	end
+	local r = m.result
+	local ok = r ~= nil and r.success == true
+	if ok and stage then
+		ok = Stages.scored(stage, { success = true, cushions = m.shot and m.shot.rails or 0 })
+	end
+	local before = type(st.scores) == "table" and st.scores[st.turn] or 0
+	local after = type(m.scores) == "table" and m.scores[st.turn] or before
+	return { ok = ok, balls = m.balls, penalty = (after or 0) < (before or 0) }
+end
+
+local function poolBalls(st)
+	local out = {}
+	for i, v in ipairs(st.balls) do
+		local b = PoolPhysics.NewBall(i, v[1], v[2])
+		b.p = Vector3.new(v[1], v[4] or 0, v[2])
+		if v[3] ~= 0 then
+			b.pocketed = v[3]
+		end
+		if v[11] == true then
+			b.off = true
+		end
+		out[i] = b
+	end
+	return out
+end
+
+local function groupRange(g)
+	if g == "low" then
+		return 1, 7
+	elseif g == "high" then
+		return 9, 15
+	end
+	return nil
+end
+
+local function groupLeft(balls, g)
+	local lo, hi = groupRange(g)
+	if not lo then
+		return 0
+	end
+	local left = 0
+	for num = lo, hi do
+		local b = balls[num + 1]
+		if b and not b.pocketed and not b.off then
+			left += 1
+		end
+	end
+	return left
+end
+
+local function evalPool(st, seat, balls0, result)
+	local g = st.groups and st.groups[seat]
+	local first = result.first and (result.first - 1) or nil
+	local foul = result.cueIn or first == nil
+	local before = g and groupLeft(balls0, g) or 0
+	if not foul and not st.breakShot then
+		if g then
+			if before > 0 then
+				local lo, hi = groupRange(g)
+				foul = not (first >= lo and first <= hi)
+			else
+				foul = first ~= 8
+			end
+		else
+			foul = first == 8
+		end
+	end
+	local eight, good = false, 0
+	for _, id in ipairs(result.pots) do
+		local num = id - 1
+		if num == 8 then
+			eight = true
+		elseif st.breakShot or not g then
+			good += 1
+		else
+			local lo, hi = groupRange(g)
+			if num >= lo and num <= hi then
+				good += 1
+			end
+		end
+	end
+	if eight then
+		if not foul and g and before == 0 then
+			return 100
+		end
+		return -100
+	end
+	if foul then
+		return -1
+	end
+	if good == 0 then
+		return 0
+	end
+	return 1 + good * 0.25
+end
+
+local function cloneBalls(src)
+	local out = {}
+	for i, b in ipairs(src) do
+		local n = PoolPhysics.NewBall(i, b.p.X, b.p.Z)
+		n.pocketed, n.off = b.pocketed, b.off
+		out[i] = n
+	end
+	return out
+end
+
+local function simPool(st, seat, shot, trace, cuePos, ballsFrom)
+	local balls = ballsFrom and cloneBalls(ballsFrom) or poolBalls(st)
+	local balls0 = ballsFrom and cloneBalls(ballsFrom) or poolBalls(st)
+	if cuePos then
+		balls[1].p = cuePos
+	end
+	local res = { pots = {}, cueIn = false }
+	PoolPhysics.Strike(
+		balls[1],
+		Vector3.new(math.cos(shot.a), 0, math.sin(shot.a)),
+		shot.p,
+		shot.s,
+		shot.t,
+		st.breakShot and PoolPhysics.Config.BreakBoost or 1,
+		0
+	)
+	local function onContact(x, y)
+		if not res.first then
+			if x == 1 then
+				res.first = y
+			elseif y == 1 then
+				res.first = x
+			end
+		end
+	end
+	local function onPocket(id, where)
+		if id == 1 then
+			res.cueIn = true
+		elseif where ~= "off" then
+			res.pots[#res.pots + 1] = id
+		end
+	end
+	local n = 0
+	while n < 60 * 25 do
+		PoolPhysics.Step(balls, 1 / 60, onContact, nil, onPocket)
+		n += 1
+		if trace and n % 2 == 0 then
+			trace(balls)
+		end
+		if PoolPhysics.IsSettled(balls) then
+			break
+		end
+	end
+	if trace then
+		trace(balls)
+	end
+	local score = evalPool(st, seat, balls0, res)
+	return { ok = score > 0, score = score, balls = balls }
+end
+
+---------------------------------------------------------------- 솔버 (프레임당 Cfg.CpuMs 만큼 최대한 굴림)
+
+-- 연산을 짧은 구간으로 나눠 한 프레임에 몰리는 부하를 제한
+local budgetAt = os.clock()
+local function yieldBudget()
+	local budget = math.clamp(tonumber(Cfg.CpuMs) or 6, 2, 30) / 1000
+	if os.clock() - budgetAt >= budget then
+		task.wait()
+		budgetAt = os.clock()
+	end
+end
+
+-- 당점 격자 (좌우 x 상하, 크기 <= MaxSpin)
+local function spinSet()
+	if not Cfg.UseSpin then
+		return { { 0, 0 } }
+	end
+	local out = {}
+	for _, s in ipairs({ -0.6, -0.3, 0, 0.3, 0.6 }) do
+		for _, t in ipairs({ -0.6, -0.3, 0, 0.3, 0.6 }) do
+			if math.sqrt(s * s + t * t) <= MAX_SPIN then
+				out[#out + 1] = { s, t }
+			end
+		end
+	end
+	return out
+end
+
+-- 1차 스윕 프로파일 {파워, 좌우, 상하}
+local function sweepProfiles()
+	local out = {}
+	for _, p in ipairs({ 0.12, 0.2, 0.3, 0.45, 0.65, 0.9 }) do
+		out[#out + 1] = { p, 0, 0 }
+	end
+	if Cfg.UseSpin then
+		for _, v in ipairs({ { 0.45, 0, 0.5 }, { 0.45, 0, -0.5 }, { 0.45, 0.5, 0 }, { 0.45, -0.5, 0 }, { 0.7, 0, 0.5 }, { 0.3, 0, -0.5 } }) do
+			out[#out + 1] = v
+		end
+	end
+	return out
+end
+
+local function clampPower(p)
+	return math.clamp(p, MIN_POWER, 1)
+end
+
+local function robustness(evalFn, shot)
+	local hits = 0
+	local deltas = { { 0.2, 0 }, { -0.2, 0 }, { 0.4, 0 }, { -0.4, 0 }, { 0, 0.04 }, { 0, -0.04 } }
+	for _, d in ipairs(deltas) do
+		local s = { a = shot.a + math.rad(d[1]), p = clampPower(shot.p + d[2]), s = shot.s, t = shot.t, cue = shot.cue }
+		if evalFn(s) then
+			hits += 1
+		end
+		yieldBudget()
+	end
+	return hits / #deltas
+end
+
+local function solveFour(ctx, token, publish)
+	local st, phys = ctx.st, ctx.phys
+	local run = stageRun()
+	local stage = run and Stages.get(run.id) or nil
+	local function evalFn(shot)
+		local r = simFour(st, phys, shot, nil, stage)
+		return r and r.ok
+	end
+	budgetAt = os.clock()
+	local clusters = {}
+	for _, prof in ipairs(sweepProfiles()) do
+		local p, s0, t0 = prof[1], prof[2], prof[3]
+		local okAt, tested = {}, {}
+		local function test(idx)
+			idx %= 1440
+			if tested[idx] == nil then
+				tested[idx] = evalFn({ a = math.rad(idx * 0.25), p = p, s = s0, t = t0 }) == true
+				yieldBudget()
+			end
+			if tested[idx] then
+				okAt[idx] = true
+			end
+			return tested[idx]
+		end
+		for deg = 0, 359 do
+			if test(deg * 4) then
+				for dir = -1, 1, 2 do
+					local k = deg * 4 + dir
+					while test(k) and math.abs(k - deg * 4) < 80 do
+						k += dir
+					end
+				end
+			end
+			if token.cancel then
+				return nil
+			end
+		end
+		local idx = 0
+		while idx < 1440 do
+			if okAt[idx] then
+				local s = idx
+				while okAt[idx + 1] do
+					idx += 1
+				end
+				clusters[#clusters + 1] = {
+					shot = { a = math.rad((s + idx) / 2 * 0.25), p = p, s = s0, t = t0 },
+					width = idx - s + 1,
+				}
+			end
+			idx += 1
+		end
+		-- 중간 결과 바로 표시 (가장 넓은 구간)
+		local best
+		for _, c in ipairs(clusters) do
+			if not best or c.width > best.width then
+				best = c
+			end
+		end
+		if best then
+			publish(best.shot)
+		end
+	end
+	if #clusters == 0 then
+		return nil
+	end
+	for _, c in ipairs(clusters) do
+		local pOk = 0
+		for _, dp in ipairs({ 0.04, -0.04 }) do
+			local s = table.clone(c.shot)
+			s.p = clampPower(s.p + dp)
+			if evalFn(s) then
+				pOk += 1
+			end
+			yieldBudget()
+		end
+		c.rob = math.min(1, c.width / 16) * 0.7 + (pOk / 2) * 0.3
+		if token.cancel then
+			return nil
+		end
+	end
+	table.sort(clusters, function(x, y)
+		return x.rob > y.rob
+	end)
+	publish(clusters[1].shot)
+	local top = {}
+	for i = 1, math.min(8, #clusters) do
+		top[#top + 1] = clusters[i]
+	end
+	for _, c in ipairs(table.clone(top)) do
+		for _, sp in ipairs(spinSet()) do
+			if sp[1] ~= c.shot.s or sp[2] ~= c.shot.t then
+				local shot = { a = c.shot.a, p = c.shot.p, s = sp[1], t = sp[2] }
+				if evalFn(shot) then
+					top[#top + 1] = { shot = shot, rob = robustness(evalFn, shot) }
+				end
+			end
+		end
+		if token.cancel then
+			return nil
+		end
+	end
+	table.sort(top, function(x, y)
+		return x.rob > y.rob
+	end)
+	for i, c in ipairs(top) do
+		c.score = 1 + c.rob * 2
+		if Cfg.Position and i <= 6 and c.rob >= 0.5 then
+			local r = simFour(st, phys, c.shot, nil, stage)
+			if r and r.ok then
+				local next, tries = 0, 0
+				for deg = 0, 359, 10 do
+					local r2 = simFour(st, phys, { a = math.rad(deg), p = 0.45, s = 0, t = 0 }, nil, stage, r.balls)
+					tries += 1
+					if r2 and r2.ok then
+						next += 1
+					end
+					yieldBudget()
+				end
+				c.score += (next / tries) * 3
+			end
+		end
+		if token.cancel then
+			return nil
+		end
+	end
+	table.sort(top, function(x, y)
+		return x.score > y.score
+	end)
+	local best = top[1]
+	return best and { a = best.shot.a % TAU, p = best.shot.p, s = best.shot.s, t = best.shot.t, rob = best.rob } or nil
+end
+
+local function pocketsOf(cfg)
+	local W, H = cfg.Width, cfg.Height
+	return {
+		Vector3.new(0, 0, 0),
+		Vector3.new(W / 2, 0, 0),
+		Vector3.new(W, 0, 0),
+		Vector3.new(0, 0, H),
+		Vector3.new(W / 2, 0, H),
+		Vector3.new(W, 0, H),
+	}
+end
+
+local function solvePool(ctx, token, publish)
+	local st = ctx.st
+	local cfg = PoolPhysics.Config
+	local R = cfg.Radius
+	local seat = st.turn
+	local balls = poolBalls(st)
+	local cue = balls[1].p
+	local inHand = st.ballInHand == true
+	budgetAt = os.clock()
+	local function free(pos)
+		if pos.X < R or pos.Z < R or pos.X > cfg.Width - R or pos.Z > cfg.Height - R then
+			return false
+		end
+		if st.breakShot and pos.X > cfg.Width * 0.25 then
+			return false
+		end
+		for i = 2, #balls do
+			local b = balls[i]
+			if not b.pocketed and not b.off and (b.p - pos).Magnitude < 2 * R + 0.002 then
+				return false
+			end
+		end
+		return true
+	end
+	local cands = {}
+	local function add(a, p, cuePos)
+		cands[#cands + 1] = { a = a % TAU, p = clampPower(p), s = 0, t = 0, cue = cuePos }
+	end
+	if st.breakShot then
+		local apex = balls[2] and balls[2].p or Vector3.new(cfg.Width * 0.75, 0, cfg.Height / 2)
+		local cuePos = inHand and Vector3.new(cfg.Width * 0.2, 0, cfg.Height / 2) or cue
+		if inHand and not free(cuePos) then
+			cuePos = cue
+		end
+		local d = apex - cuePos
+		local base = math.atan2(d.Z, d.X)
+		for k = -6, 6 do
+			for _, p in ipairs({ 0.85, 1 }) do
+				add(base + math.rad(k * 0.5), p, inHand and cuePos or nil)
+			end
+		end
+	else
+		for i = 2, #balls do
+			local b = balls[i]
+			if not b.pocketed and not b.off then
+				for _, pk in ipairs(pocketsOf(cfg)) do
+					local dir = pk - b.p
+					if dir.Magnitude > 1e-3 then
+						dir = dir.Unit
+						local ghost = b.p - dir * (2 * R)
+						local cuePos = cue
+						if inHand then
+							cuePos = b.p - dir * (2 * R + 0.35)
+							if not free(cuePos) then
+								cuePos = nil
+							end
+						end
+						if cuePos then
+							local d = ghost - cuePos
+							local base = math.atan2(d.Z, d.X)
+							for _, off in ipairs({ 0, 0.3, -0.3 }) do
+								for _, p in ipairs({ 0.25, 0.45, 0.7 }) do
+									add(base + math.rad(off), p, inHand and cuePos or nil)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		if not inHand then
+			for deg = 0, 358, 2 do
+				add(math.rad(deg), 0.45, nil)
+			end
+		end
+	end
+	local results = {}
+	for _, c in ipairs(cands) do
+		local r = simPool(st, seat, c, nil, c.cue)
+		if r.score > 0 then
+			results[#results + 1] = { shot = c, score = r.score }
+			if #results == 1 then
+				publish(c)
+			end
+		end
+		yieldBudget()
+		if token.cancel then
+			return nil
+		end
+	end
+	if #results == 0 then
+		for _, c in ipairs(cands) do
+			local r = simPool(st, seat, c, nil, c.cue)
+			if r.score == 0 then
+				return { a = c.a, p = c.p, s = 0, t = 0, cue = c.cue, rob = 0, safety = true }
+			end
+			yieldBudget()
+		end
+		return nil
+	end
+	table.sort(results, function(x, y)
+		return x.score > y.score
+	end)
+	publish(results[1].shot)
+	-- 상위 후보에 당점 변형 추가 (끌어치기/밀어치기/좌우)
+	local variants = {}
+	for i = 1, math.min(10, #results) do
+		local c = results[i]
+		variants[#variants + 1] = { shot = c.shot, score = c.score }
+		if Cfg.UseSpin and i <= 5 then
+			for _, sp in ipairs({ { 0, 0.4 }, { 0, -0.4 }, { 0, 0.6 }, { 0, -0.6 }, { 0.3, 0 }, { -0.3, 0 } }) do
+				local s = { a = c.shot.a, p = c.shot.p, s = sp[1], t = sp[2], cue = c.shot.cue }
+				local r = simPool(st, seat, s, nil, s.cue)
+				if r.score > 0 then
+					variants[#variants + 1] = { shot = s, score = r.score, balls = r.balls }
+				end
+				yieldBudget()
+			end
+		end
+		if token.cancel then
+			return nil
+		end
+	end
+	local best, bestScore
+	for _, v in ipairs(variants) do
+		local c = v.shot
+		local rob = robustness(function(s)
+			return simPool(st, seat, s, nil, c.cue).score > 0
+		end, c)
+		local sc = v.score + rob * 2
+		-- 다음 샷 보너스: 공이 멈춘 뒤 내 공을 넣을 수 있는 길이 남는지
+		if Cfg.Position and rob >= 0.5 then
+			local after = v.balls or simPool(st, seat, c, nil, c.cue).balls
+			local cueP = after[1].p
+			local tries, hits = 0, 0
+			for i = 2, #after do
+				local b = after[i]
+				if not b.pocketed and not b.off and tries < 12 then
+					for _, pk in ipairs(pocketsOf(cfg)) do
+						local dir = pk - b.p
+						if dir.Magnitude > 1e-3 and tries < 12 then
+							local ghost = b.p - dir.Unit * (2 * R)
+							local d = ghost - cueP
+							tries += 1
+							local r2 = simPool(st, seat, { a = math.atan2(d.Z, d.X), p = 0.4, s = 0, t = 0 }, nil, nil, after)
+							if r2.score > 0 then
+								hits += 1
+							end
+							yieldBudget()
+						end
+					end
+				end
+			end
+			sc += hits > 0 and (1 + math.min(hits, 4) * 0.25) or 0
+		end
+		if not bestScore or sc > bestScore then
+			best, bestScore = { a = c.a, p = c.p, s = c.s, t = c.t, cue = c.cue, rob = rob }, sc
+		end
+		if token.cancel then
+			return nil
+		end
+	end
+	return best
+end
+
+---------------------------------------------------------------- 수비 솔버 (상대 득점 확률 최소화)
+
+local function defendFour(ctx, token, publish)
+	local st, phys = ctx.st, ctx.phys
+	budgetAt = os.clock()
+	local opp = st.turn == 1 and 2 or 1
+	local oppSt = setmetatable({ turn = opp }, { __index = st })
+	local cands = {}
+	for deg = 0, 355, 5 do
+		for _, p in ipairs({ 0.15, 0.3, 0.45 }) do
+			local shot = { a = math.rad(deg), p = p, s = 0, t = 0 }
+			local r = simFour(st, phys, shot)
+			if r and not r.penalty then
+				cands[#cands + 1] = { shot = shot, ok = r.ok, balls = r.balls }
+			end
+			yieldBudget()
+		end
+		if token.cancel then
+			return nil
+		end
+	end
+	if #cands == 0 then
+		return nil
+	end
+	-- 골고루 최대 18개만 상대 시점 평가 (10도 x 파워 2단계 교차)
+	local step = math.max(1, math.floor(#cands / 18))
+	local best, bestScore
+	for i = 1, #cands, step do
+		local c = cands[i]
+		local hits, tries = 0, 0
+		for deg = 0, 359, 10 do
+			local p = (deg / 10) % 2 == 0 and 0.35 or 0.65
+			local r2 = simFour(oppSt, phys, { a = math.rad(deg), p = p, s = 0, t = 0 }, nil, nil, c.balls)
+			tries += 1
+			if r2 and r2.ok then
+				hits += 1
+			end
+			yieldBudget()
+		end
+		local sc = -(hits / tries) + (c.ok and 0.5 or 0)
+		if not bestScore or sc > bestScore then
+			best, bestScore = c, sc
+			publish(c.shot)
+		end
+		if token.cancel then
+			return nil
+		end
+	end
+	return best and { a = best.shot.a, p = best.shot.p, s = 0, t = 0, rob = 0, defense = true } or nil
+end
+
+local function defendPool(ctx, token, publish)
+	local st = ctx.st
+	local cfg = PoolPhysics.Config
+	local R = cfg.Radius
+	local seat = st.turn
+	local opp = seat == 1 and 2 or 1
+	local oppSt = setmetatable({ breakShot = false }, { __index = st })
+	budgetAt = os.clock()
+	local cands = {}
+	for deg = 0, 357, 3 do
+		for _, p in ipairs({ 0.18, 0.32 }) do
+			local shot = { a = math.rad(deg), p = p, s = 0, t = 0 }
+			local r = simPool(st, seat, shot)
+			if r.score >= 0 and r.score < 100 then
+				cands[#cands + 1] = { shot = shot, balls = r.balls, potted = r.score > 0 }
+			end
+			yieldBudget()
+		end
+		if token.cancel then
+			return nil
+		end
+	end
+	if #cands == 0 then
+		return nil
+	end
+	local step = math.max(1, math.floor(#cands / 14))
+	local best, bestScore
+	for i = 1, #cands, step do
+		local c = cands[i]
+		local cueP = c.balls[1].p
+		local hits, tries = 0, 0
+		for j = 2, #c.balls do
+			local b = c.balls[j]
+			if not b.pocketed and not b.off and tries < 30 then
+				for _, pk in ipairs(pocketsOf(cfg)) do
+					local dir = pk - b.p
+					if dir.Magnitude > 1e-3 and tries < 30 then
+						local ghost = b.p - dir.Unit * (2 * R)
+						local d = ghost - cueP
+						tries += 1
+						local r2 = simPool(oppSt, opp, { a = math.atan2(d.Z, d.X), p = 0.45, s = 0, t = 0 }, nil, nil, c.balls)
+						if r2.score > 0 then
+							hits += 1
+						end
+						yieldBudget()
+					end
+				end
+			end
+		end
+		local sc = -(hits / math.max(1, tries)) + (c.potted and 0.6 or 0)
+		if not bestScore or sc > bestScore then
+			best, bestScore = c, sc
+			publish(c.shot)
+		end
+		if token.cancel then
+			return nil
+		end
+	end
+	return best and { a = best.shot.a, p = best.shot.p, s = 0, t = 0, rob = 0, defense = true } or nil
+end
+
+-- 솔버 슬롯: attack(공격) / defense(수비)
+-- result: 화면 표시용 (중간 결과 포함), final: 최종 확정 여부
+local slots = {
+	attack = { key = nil, result = nil, final = false, running = nil },
+	defense = { key = nil, result = nil, final = false, running = nil },
+}
+
+local function turnKey(ctx)
+	return ctx.kind .. ":" .. tostring(ctx.st.round) .. ":" .. tostring(ctx.st.turnId)
+end
+
+local SOLVERS = {
+	attack = { four = solveFour, pool = solvePool },
+	defense = { four = defendFour, pool = defendPool },
+}
+
+local function requestSolve(ctx, mode)
+	local slot = slots[mode]
+	local key = turnKey(ctx)
+	if slot.key == key then
+		return slot
+	end
+	if slot.running then
+		slot.running.cancel = true
+	end
+	slot.key, slot.result, slot.final = key, nil, false
+	local token = { cancel = false }
+	slot.running = token
+	local function publish(shot)
+		if not token.cancel and slot.key == key and not slot.final then
+			slot.result = shot
+		end
+	end
+	task.spawn(function()
+		local ok, res = pcall(SOLVERS[mode][ctx.kind], ctx, token, publish)
+		if token.cancel or not alive then
+			return
+		end
+		slot.running = nil
+		if not ok then
+			warn("[NeoheeAI] solver error:", res)
+			res = nil
+		end
+		slot.result = res or false
+		slot.final = true
+	end)
+	return slot
+end
+
+local function slotFor(ctx, mode)
+	local slot = slots[mode]
+	return slot.key == turnKey(ctx) and slot or nil
+end
+
+---------------------------------------------------------------- 궤적 선 + 고스트 공
+
+local ghost = { folder = nil, balls = {}, segs = {}, view = nil, viewKey = nil }
+
+local function ghostFolder()
+	if not ghost.folder or not ghost.folder.Parent then
+		local f = Instance.new("Folder")
+		f.Name = HttpService:GenerateGUID(false):sub(1, 8)
+		f.Parent = workspace.CurrentCamera
+		ghost.folder = f
+		ghost.balls, ghost.segs = {}, {}
+	end
+	return ghost.folder
+end
+
+local function mkPart(shape)
+	local p = Instance.new("Part")
+	p.Shape = shape
+	p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch, p.CastShadow = true, false, false, false, false
+	p.Material = Enum.Material.Neon
+	p.Transparency = 1
+	p.Parent = ghostFolder()
+	return p
+end
+
+local function findView(cfg)
+	local key = tostring(cfg.Width)
+	if ghost.viewKey == key and ghost.view and ghost.view.Parent then
+		return ghost.view
+	end
+	local bv = workspace:FindFirstChild("BilliardsView")
+	if not bv then
+		return nil
+	end
+	local S = cfg.VisualScale or 4.31
+	for _, m in ipairs(bv:GetChildren()) do
+		local pa = m:FindFirstChild("PlayArea")
+		if pa and math.abs(pa.Size.X - cfg.Width * S) < 0.3 then
+			ghost.view, ghost.viewKey = pa, key
+			return pa
+		end
+	end
+	return nil
+end
+
+local function toWorld(pa, cfg, p)
+	local S = cfg.VisualScale or 4.31
+	return pa.CFrame
+		* Vector3.new((p.X - cfg.Width / 2) * S, cfg.Radius * S - pa.Size.Y / 2 + 0.02, (p.Z - cfg.Height / 2) * S)
+end
+
+local FOUR_COLORS = {
+	Color3.fromRGB(255, 255, 255),
+	Color3.fromRGB(255, 220, 40),
+	Color3.fromRGB(255, 60, 60),
+	Color3.fromRGB(255, 60, 60),
+}
+
+local function ballColor(kind, i)
+	if kind == "pool" then
+		local num = i - 1
+		if num == 0 then
+			return Color3.fromRGB(255, 255, 255)
+		elseif num == 8 then
+			return Color3.fromRGB(60, 60, 60)
+		elseif num < 8 then
+			return Color3.fromRGB(255, 150, 40)
+		end
+		return Color3.fromRGB(80, 170, 255)
+	end
+	return FOUR_COLORS[i] or Color3.fromRGB(255, 220, 40)
+end
+
+local function hideGhost()
+	for _, p in pairs(ghost.balls) do
+		p.Transparency = 1
+	end
+	for _, p in ipairs(ghost.segs) do
+		p.Transparency = 1
+	end
+end
+
+-- mode: "ai" (AI 추천) | "mine" (내 조준)
+local function drawGhost(ctx, shot, mode)
+	local cfg = ctx.phys.Config
+	local pa = findView(cfg)
+	if not pa then
+		return
+	end
+	local S = cfg.VisualScale or 4.31
+	local paths, last = {}, {}
+	local drawBudgetAt = os.clock()
+	local MAX_TRACE_POINTS = 90
+	local function trace(balls)
+		-- 미리보기 시뮬레이션도 일정 시간마다 양보해 렌더 프레임 정체 방지
+		if os.clock() - drawBudgetAt >= 0.006 then
+			task.wait()
+			drawBudgetAt = os.clock()
+		end
+		for i, b in ipairs(balls) do
+			if not b.off then
+				local path = paths[i]
+				local prev = last[i]
+				if (not prev or (b.p - prev).Magnitude > 0.025)
+					and (not path or #path < MAX_TRACE_POINTS) then
+					path = path or {}
+					paths[i] = path
+					path[#path + 1] = b.p
+					last[i] = b.p
+				end
+			end
+		end
+	end
+	local r
+	if ctx.kind == "four" then
+		local run = stageRun()
+		r = simFour(ctx.st, ctx.phys, shot, trace, run and Stages.get(run.id) or nil)
+	else
+		r = simPool(ctx.st, ctx.st.turn, shot, trace, shot.cue)
+	end
+	if not r then
+		hideGhost()
+		return
+	end
+	local cueIdx = ctx.kind == "four" and ctx.st.turn or 1
+	-- 득점 가능한 궤적은 파란색, 득점이 아닌 궤적은 빨간색
+	local cueColor = r.ok
+		and Color3.fromRGB(45, 145, 255)
+		or Color3.fromRGB(255, 70, 70)
+	-- 멈춘 위치 고스트 공
+	for i, b in ipairs(r.balls) do
+		local gp = ghost.balls[i]
+		if not gp or not gp.Parent then
+			gp = mkPart(Enum.PartType.Ball)
+			gp.Size = Vector3.one * cfg.Radius * 2 * S
+			ghost.balls[i] = gp
+		end
+		local moved = paths[i] and #paths[i] > 1
+		if b.pocketed or b.off or not moved then
+			gp.Transparency = 1
+		else
+			gp.Color = i == cueIdx and cueColor or ballColor(ctx.kind, i)
+			gp.Transparency = 0.55
+			gp.CFrame = CFrame.new(toWorld(pa, cfg, b.p))
+		end
+	end
+	for i = #r.balls + 1, #ghost.balls do
+		ghost.balls[i].Transparency = 1
+	end
+	-- 궤적 선 (움직인 공만)
+	local used = 0
+	local thick = cfg.Radius * S * 0.28
+	for i, pts in pairs(paths) do
+		if #pts > 1 then
+			local color = i == cueIdx and cueColor or ballColor(ctx.kind, i)
+			local prevW = toWorld(pa, cfg, pts[1])
+			for k = 2, #pts do
+				local w = toWorld(pa, cfg, pts[k])
+				local len = (w - prevW).Magnitude
+				if len > 1e-3 then
+					used += 1
+					local seg = ghost.segs[used]
+					if not seg or not seg.Parent then
+						seg = mkPart(Enum.PartType.Block)
+						ghost.segs[used] = seg
+					end
+					seg.Size = Vector3.new(thick, thick * 0.5, len + thick * 0.5)
+					seg.CFrame = CFrame.lookAt((prevW + w) / 2, w)
+					seg.Color = color
+					seg.Transparency = i == cueIdx and 0.15 or 0.35
+					prevW = w
+				end
+			end
+		end
+	end
+	for k = used + 1, #ghost.segs do
+		ghost.segs[k].Transparency = 1
+	end
+end
+
+---------------------------------------------------------------- 메인 루프 (표시)
+
+local lastDraw, lastDrawKey = 0, nil
+local ghostDrawing = false
+
+track(RunService.Heartbeat:Connect(function()
+	if not alive then
+		return
+	end
+	local now = os.clock()
+	if now - lastDraw < 0.05 then
+		return
+	end
+	lastDraw = now
+	local ok, ctx = pcall(context)
+	if not ok or not ctx then
+		hideGhost()
+		return
+	end
+	if ctx.mine then
+		requestSolve(ctx, "attack") -- 공격 수는 항상 미리 계산
+	end
+	if not Cfg.Preview or not ctx.mine then
+		hideGhost()
+		lastDrawKey = nil
+		return
+	end
+	local aim = readAim(ctx)
+	local shot, mode
+	local slot = slotFor(ctx, "attack")
+	if aim and aim.p > 0.01 then
+		-- 내가 파워를 당기는 중: 내 조준 고스트
+		shot = { a = aim.a, p = clampPower(aim.p), s = aim.s, t = aim.t, cue = aim.cue }
+		mode = "mine"
+	elseif Cfg.ShowAI and slot and slot.result then
+		shot, mode = slot.result, (slot == slots.defense) and "def" or "ai"
+	end
+	if not shot then
+		hideGhost()
+		lastDrawKey = nil
+		return
+	end
+	local dkey = string.format(
+		"%s|%s|%.4f|%.3f|%.2f|%.2f|%s",
+		mode,
+		turnKey(ctx),
+		shot.a,
+		shot.p,
+		shot.s,
+		shot.t,
+		tostring(ctx.st.sequence or ctx.st.shotSeq)
+	)
+	if dkey ~= lastDrawKey then
+		-- Heartbeat 안에서 물리 시뮬레이션/파트 생성을 직접 하지 않음
+		if ghostDrawing then
+			lastDrawKey = nil -- 현재 계산이 끝난 뒤 최신 조준값으로 다시 그림
+			return
+		end
+		lastDrawKey = dkey
+		ghostDrawing = true
+		task.spawn(function()
+			local okd, derr = pcall(drawGhost, ctx, shot, mode)
+			if not okd then
+				warn("[NeoheeAI] draw error:", derr)
+			end
+			ghostDrawing = false
+		end)
+	end
+end))
+
+---------------------------------------------------------------- 정리
+
+local function cleanup()
+	if cleaned then
+		return
+	end
+	cleaned = true
+	alive = false
+	for _, slot in pairs(slots) do
+		if slot.running then
+			slot.running.cancel = true
+		end
+	end
+	for _, c in ipairs(conns) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	table.clear(conns)
+	pcall(function()
+		if four.fn then
+			local d = up(four.fn, F_DRAG)
+			if type(d) == "table" and d.__ai then
+				debug.setupvalue(four.fn, F_DRAG, nil)
+			end
+		end
+	end)
+	for _, inst in ipairs({ ghost.folder }) do
+		if inst then
+			pcall(function()
+				inst:Destroy()
+			end)
+		end
+	end
+	if Fluent then
+		pcall(function()
+			Fluent:Destroy()
+		end)
+	end
+	if genv[KEY] == cleanup then
+		genv[KEY] = nil
+	end
+end
+genv[KEY] = cleanup
+
+---------------------------------------------------------------- UI (Fluent)
+
+Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
+local SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua"))()
+local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua"))()
+
+local Window = Fluent:CreateWindow({
+	Title = "당구 궤적 미리보기",
+	SubTitle = "4구 · 3구 · 8볼 궤적 미리보기",
+	TabWidth = 150,
+	Size = UDim2.fromOffset(560, 460),
+	Acrylic = false,
+	Theme = "Dark",
+	MinimizeKey = Enum.KeyCode.RightControl,
+})
+
+local Tabs = {
+	Preview = Window:AddTab({ Title = "궤적", Icon = "eye" }),
+	Settings = Window:AddTab({ Title = "설정", Icon = "settings" }),
+}
+
+local function bind(el, field)
+	el:OnChanged(function(v)
+		Cfg[field] = v
+		lastDrawKey = nil
+	end)
+end
+
+bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "내 턴에 공 궤적 표시 (파란색 = 득점 가능 / 빨간색 = 득점 실패)", Default = Cfg.Preview }), "Preview")
+bind(Tabs.Preview:AddToggle("ShowAI", { Title = "AI 추천 궤적", Description = "득점 가능 궤적은 파란색, 실패 궤적은 빨간색으로 표시", Default = Cfg.ShowAI }), "ShowAI")
+
+Tabs.Settings:AddButton({
+	Title = "스크립트 종료",
+	Description = "궤적 표시와 계산을 종료합니다",
+	Callback = cleanup,
+})
+
+SaveManager:SetLibrary(Fluent)
+InterfaceManager:SetLibrary(Fluent)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({})
+InterfaceManager:SetFolder("NeoheeAI")
+SaveManager:SetFolder("NeoheeAI/billiards")
+InterfaceManager:BuildInterfaceSection(Tabs.Settings)
+SaveManager:BuildConfigSection(Tabs.Settings)
+
+Window:SelectTab(1)
+SaveManager:LoadAutoloadConfig()
+
+task.spawn(function()
+	while alive do
+		task.wait(1)
+		if Fluent.Unloaded then
+			cleanup()
+			break
+		end
+	end
+end)
+
+notify("당구 궤적 표시", "파란색은 득점 가능, 빨간색은 득점 실패 궤적입니다")
