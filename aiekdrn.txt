@@ -38,7 +38,12 @@ local Cfg = {
 	ShowAI = true,
 	Position = true,
 	UseSpin = true,
-	CpuMs = 6,
+	CpuMs = 4, -- 낮은 프레임 부하 우선
+	AutoPlay = false,
+	Natural = true,
+	Countdown = 2,
+	RotateTime = 0.75,
+	PullTime = 0.6,
 }
 
 local alive = true
@@ -1129,6 +1134,8 @@ end
 ---------------------------------------------------------------- 큐 방향만 부드럽게 맞추기 (샷은 사용자가 직접 실행)
 
 local cueMoving = false
+local autoPlayEnabled = false
+local autoAimTurnKey = nil
 
 local function cueAngleIO(ctx)
 	if ctx.kind == "four" and four.native then
@@ -1229,7 +1236,187 @@ local function moveCueToRecommendation()
 	end)
 end
 
--- K 키를 누르면 현재 내 턴의 추천 방향으로 즉시 큐 조준
+---------------------------------------------------------------- 자동 샷 실행 (게임의 기본 shoot 함수 사용)
+
+local shooting = false
+local shotFor = nil
+local autoFor = nil
+
+local function stillMine(key)
+	local c = context()
+	return (c and c.mine and turnKey(c) == key) and c or nil
+end
+
+-- 게임 자체 조준/당점/파워/샷 함수를 사용하며, 직접 RemoteEvent 패킷을 만들지 않음
+local function aimIO(ctx)
+	if ctx.kind == "four" and four.native then
+		local fn, ui = four.fn, ctx.ui
+		return {
+			get = function()
+				return ui.rawAngle or up(fn, F_ANGLE) or 0
+			end,
+			set = function(a)
+				ui.rawAngle = a
+			end,
+			spin = function(s, t)
+				debug.setupvalue(fn, F_SPIN_X, s)
+				debug.setupvalue(fn, F_SPIN_Y, t)
+			end,
+			pull = function(p)
+				local d = up(fn, F_DRAG)
+				if type(d) ~= "table" or d.mode ~= "bar" or not d.__ai then
+					d = { mode = "bar", rawPower = 0, power = 0, startY = 0, travel = 1e9, __ai = true }
+					debug.setupvalue(fn, F_DRAG, d)
+				end
+				d.rawPower, d.power = p, p
+			end,
+			fire = function(shot)
+				debug.setupvalue(fn, F_ANGLE, shot.a)
+				ui.rawAngle = shot.a
+				local thin = ui.guideThin
+				ui.guideThin = false
+				local ok, err = pcall(fn, clampPower(shot.p))
+				ui.guideThin = thin
+				local d = up(fn, F_DRAG)
+				if type(d) == "table" and d.__ai then
+					debug.setupvalue(fn, F_DRAG, nil)
+				end
+				return ok and up(fn, F_PENDING) == true, err
+			end,
+		}
+	elseif ctx.kind == "pool" and pool.native then
+		local fn = pool.shoot
+		local aim = up(fn, P_AIM)
+		if type(aim) ~= "table" then return nil end
+		return {
+			get = function()
+				return aim.angle or 0
+			end,
+			set = function(a)
+				aim.goal, aim.turn = nil, nil
+				aim.angle = wrapAngle(a)
+			end,
+			spin = function(s, t)
+				local setSpin = up(fn, P_SETSPIN)
+				if type(setSpin) ~= "function" or not pcall(setSpin, Vector2.new(s, t)) then
+					local sp = up(fn, P_SPIN)
+					if type(sp) == "table" then
+						sp.side, sp.top = s, t
+					end
+				end
+			end,
+			pull = function(p)
+				aim.power = p
+			end,
+			place = function(pos)
+				aim.cue = pos
+				local balls = up(fn, P_BALLS)
+				if type(balls) == "table" and balls[1] then
+					balls[1].p = pos
+				end
+			end,
+			fire = function(shot)
+				aim.angle = wrapAngle(shot.a)
+				local sp = up(fn, P_SPIN)
+				if type(sp) == "table" then
+					sp.side, sp.top = shot.s, shot.t
+				end
+				local ok, err = pcall(fn, clampPower(shot.p))
+				aim.power = 0
+				return ok and aim.fired == true, err
+			end,
+		}
+	end
+	return nil
+end
+
+local function autoPlayShot(ctx, shot)
+	if shooting or not shot then return end
+	shooting = true
+	local key = turnKey(ctx)
+	shotFor = key
+	local ok, err = pcall(function()
+		local io = aimIO(ctx)
+		if not io then
+			notify("오토플레이", "현재 게임 조준 함수를 찾지 못해 샷을 실행하지 않았습니다.")
+			return
+		end
+		if shot.cue and io.place then io.place(shot.cue) end
+
+		local natural = Cfg.Natural
+		local startAngle = io.get()
+		local delta = wrapAngle(shot.a - startAngle)
+		local duration = natural and Cfg.RotateTime * (0.5 + math.min(1, math.abs(delta) / math.pi)) or 0
+		local started = os.clock()
+		while duration > 0 do
+			if not stillMine(key) or not alive then return end
+			local t = math.min(1, (os.clock() - started) / duration)
+			local eased = 1 - (1 - t) ^ 3
+			io.set(startAngle + delta * eased)
+			if t >= 1 then break end
+			RunService.RenderStepped:Wait()
+		end
+		io.set(shot.a)
+		io.spin(shot.s or 0, shot.t or 0)
+
+		for n = Cfg.Countdown, 1, -1 do
+			if not natural then break end
+			if not stillMine(key) or not alive then return end
+			notify("오토플레이", "샷 실행 " .. tostring(n))
+			task.wait(0.45)
+		end
+
+		local pullDuration = natural and Cfg.PullTime or 0
+		started = os.clock()
+		while pullDuration > 0 do
+			if not stillMine(key) or not alive then
+				io.pull(0)
+				return
+			end
+			local t = math.min(1, (os.clock() - started) / pullDuration)
+			io.pull(shot.p * (1 - (1 - t) ^ 2))
+			if t >= 1 then break end
+			RunService.RenderStepped:Wait()
+		end
+		io.pull(shot.p)
+		if not stillMine(key) then
+			io.pull(0)
+			return
+		end
+		local fired, fireErr = io.fire(shot)
+		if not fired then
+			warn("[NeoheeAI] native shot was not confirmed:", fireErr)
+			notify("오토플레이", "게임 기본 샷 함수가 샷을 확인하지 못했습니다.")
+		end
+	end)
+	if not ok then
+		warn("[NeoheeAI] auto-play error:", err)
+		notify("오토플레이 오류", "샷 실행 중 오류가 발생했습니다.")
+	end
+	shooting = false
+end
+
+local function autoPlayTurn(ctx, key)
+	local slot = requestSolve(ctx, "attack")
+	while alive and autoPlayEnabled and slot.key == key and not slot.final do
+		if not stillMine(key) then return end
+		task.wait(0.12)
+	end
+	if not alive or not autoPlayEnabled or not stillMine(key) then return end
+	if slot.final and slot.result and slot.result ~= false then
+		local fresh = stillMine(key)
+		if fresh then
+			autoPlayShot(fresh, slot.result)
+		end
+	else
+		notify("오토플레이", "득점 추천 샷을 찾지 못해 이번 턴은 건너뜁니다.")
+	end
+end
+
+-- K: 현재 턴 추천 방향으로 수동 조준
+-- F: 자동 조준 모드 켜기/끄기
+-- 참고: 이 파일에서 확인된 것은 조준값 변경과 로컬 시뮬레이션뿐입니다.
+-- 실제 서버 샷 실행 방식은 확인되지 않아 F 모드는 자동 조준까지만 수행합니다.
 track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if not alive or gameProcessed then
 		return
@@ -1239,6 +1426,15 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	end
 	if input.KeyCode == Enum.KeyCode.K then
 		moveCueToRecommendation()
+	elseif input.KeyCode == Enum.KeyCode.F then
+		autoPlayEnabled = not autoPlayEnabled
+		autoAimTurnKey = nil
+		notify(
+			autoPlayEnabled and "오토플레이 ON" or "오토플레이 OFF",
+			autoPlayEnabled
+				and "내 턴에 추천 샷을 계산하고 큐 조준·당점·파워·샷까지 자동 실행합니다."
+				or "자동 플레이를 중지했습니다."
+		)
 	end
 end))
 
@@ -1262,7 +1458,9 @@ track(RunService.Heartbeat:Connect(function()
 		return
 	end
 	if ctx.mine then
-		requestSolve(ctx, "attack") -- 추천 방향은 미리 계산하지만 K를 누르기 전에는 큐를 움직이지 않음
+		local slot = requestSolve(ctx, "attack")
+	else
+		autoAimTurnKey = nil
 	end
 	if not Cfg.Preview or not ctx.mine then
 		hideGhost()
@@ -1312,6 +1510,29 @@ track(RunService.Heartbeat:Connect(function()
 	end
 end))
 
+-- F 오토플레이: 내 턴마다 솔버 결과를 기다린 뒤 한 번만 샷 실행
+task.spawn(function()
+	while alive do
+		task.wait(0.2) -- 불필요한 매 프레임 검사 방지
+		if not autoPlayEnabled or shooting then
+			continue
+		end
+		local ok, ctx = pcall(context)
+		if ok and ctx and ctx.mine then
+			local key = turnKey(ctx)
+			if autoFor ~= key and shotFor ~= key then
+				autoFor = key
+				task.spawn(function()
+					local okTurn, errTurn = pcall(autoPlayTurn, ctx, key)
+					if not okTurn then
+						warn("[NeoheeAI] auto-play turn error:", errTurn)
+					end
+				end)
+			end
+		end
+	end
+end)
+
 ---------------------------------------------------------------- 정리
 
 local function cleanup()
@@ -1320,6 +1541,7 @@ local function cleanup()
 	end
 	cleaned = true
 	alive = false
+	autoPlayEnabled = false
 	for _, slot in pairs(slots) do
 		if slot.running then
 			slot.running.cancel = true
@@ -1365,7 +1587,7 @@ local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.
 
 local Window = Fluent:CreateWindow({
 	Title = "당구 궤적 · 자동 큐 조준",
-	SubTitle = "내 턴에 추천 방향 자동 조정 · 샷은 직접 실행",
+	SubTitle = "F 오토플레이 · K 추천 방향 조준",
 	TabWidth = 150,
 	Size = UDim2.fromOffset(560, 460),
 	Acrylic = false,
@@ -1387,6 +1609,11 @@ end
 
 bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "내 턴에 공 궤적 표시 (파란색 = 득점 가능 / 빨간색 = 득점 실패)", Default = Cfg.Preview }), "Preview")
 bind(Tabs.Preview:AddToggle("ShowAI", { Title = "AI 추천 궤적", Description = "득점 가능 궤적은 파란색, 실패 궤적은 빨간색으로 표시", Default = Cfg.ShowAI }), "ShowAI")
+bind(Tabs.Settings:AddToggle("Natural", { Title = "자연스러운 샷 동작", Description = "큐 회전과 파워 당기기를 부드럽게 실행", Default = Cfg.Natural }), "Natural")
+bind(Tabs.Settings:AddSlider("Countdown", { Title = "샷 전 대기(초)", Default = Cfg.Countdown, Min = 0, Max = 5, Rounding = 0 }), "Countdown")
+bind(Tabs.Settings:AddSlider("RotateTime", { Title = "큐 회전 시간", Default = Cfg.RotateTime, Min = 0.2, Max = 2, Rounding = 1 }), "RotateTime")
+bind(Tabs.Settings:AddSlider("PullTime", { Title = "파워 당기는 시간", Default = Cfg.PullTime, Min = 0.2, Max = 2, Rounding = 1 }), "PullTime")
+bind(Tabs.Settings:AddSlider("CpuMs", { Title = "계산 시간 분할(ms)", Description = "낮출수록 프레임 부담이 줄고 계산이 오래 걸립니다", Default = Cfg.CpuMs, Min = 2, Max = 15, Rounding = 0 }), "CpuMs")
 
 Tabs.Settings:AddButton({
 	Title = "스크립트 종료",
@@ -1416,4 +1643,4 @@ task.spawn(function()
 	end
 end)
 
-notify("당구 궤적 · 자동 큐 조준", "내 턴에 추천 방향으로 큐가 자동 이동합니다. 파워 조절과 샷은 직접 하세요")
+notify("당구 AI", "F 오토플레이 ON/OFF · K 추천 방향 조준 · RightCtrl 메뉴")
