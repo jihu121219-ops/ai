@@ -13,6 +13,7 @@ local Players = svc("Players")
 local ReplicatedStorage = svc("ReplicatedStorage")
 local RunService = svc("RunService")
 local HttpService = svc("HttpService")
+local UserInputService = svc("UserInputService")
 
 local LP = Players.LocalPlayer
 local Billiards = ReplicatedStorage:WaitForChild("Billiards")
@@ -1228,11 +1229,23 @@ local function moveCueToRecommendation()
 	end)
 end
 
+-- K 키를 누르면 현재 내 턴의 추천 방향으로 즉시 큐 조준
+track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not alive or gameProcessed then
+		return
+	end
+	if UserInputService:GetFocusedTextBox() then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.K then
+		moveCueToRecommendation()
+	end
+end))
+
 ---------------------------------------------------------------- 메인 루프 (표시)
 
 local lastDraw, lastDrawKey = 0, nil
 local ghostDrawing = false
-local autoCueTurnKey = nil
 
 track(RunService.Heartbeat:Connect(function()
 	if not alive then
@@ -1249,22 +1262,7 @@ track(RunService.Heartbeat:Connect(function()
 		return
 	end
 	if ctx.mine then
-		requestSolve(ctx, "attack") -- 공격 수는 항상 미리 계산
-
-		-- 내 턴의 추천 계산이 최종 완료되면 한 턴에 한 번 자동으로 큐 방향만 맞춤
-		local currentKey = turnKey(ctx)
-		local attackSlot = slotFor(ctx, "attack")
-		local currentAim = readAim(ctx)
-		if attackSlot
-			and attackSlot.final
-			and attackSlot.result
-			and attackSlot.result ~= false
-			and autoCueTurnKey ~= currentKey
-			and not cueMoving
-			and (not currentAim or (currentAim.p or 0) <= 0.01) then
-			autoCueTurnKey = currentKey
-			moveCueToRecommendation()
-		end
+		requestSolve(ctx, "attack") -- 추천 방향은 미리 계산하지만 K를 누르기 전에는 큐를 움직이지 않음
 	end
 	if not Cfg.Preview or not ctx.mine then
 		hideGhost()
