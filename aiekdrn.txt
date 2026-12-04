@@ -1124,6 +1124,110 @@ local function drawGhost(ctx, shot, mode)
 	end
 end
 
+
+---------------------------------------------------------------- 큐 방향만 부드럽게 맞추기 (샷은 사용자가 직접 실행)
+
+local cueMoving = false
+
+local function cueAngleIO(ctx)
+	if ctx.kind == "four" and four.native then
+		local fn, ui = four.fn, ctx.ui
+		return {
+			get = function()
+				return ui.rawAngle or up(fn, F_ANGLE) or 0
+			end,
+			set = function(a)
+				ui.rawAngle = a
+			end,
+		}
+	elseif ctx.kind == "pool" and pool.native then
+		local fn = pool.shoot
+		local aim = up(fn, P_AIM)
+		if type(aim) ~= "table" then
+			return nil
+		end
+		return {
+			get = function()
+				return aim.angle or 0
+			end,
+			set = function(a)
+				aim.goal, aim.turn = nil, nil
+				aim.angle = wrapAngle(a)
+			end,
+		}
+	end
+	return nil
+end
+
+local function moveCueToRecommendation()
+	if cueMoving then
+		notify("큐 이동 중", "현재 큐 방향을 맞추고 있어요")
+		return
+	end
+
+	local ok, ctx = pcall(context)
+	if not ok or not ctx or not ctx.mine then
+		notify("큐 방향 맞추기", "내 차례에만 사용할 수 있어요")
+		return
+	end
+
+	local slot = slotFor(ctx, "attack")
+	local shot = slot and slot.result
+	if not shot or shot == false then
+		notify("추천 궤적 계산 중", "잠시 후 다시 눌러 주세요")
+		return
+	end
+
+	local io = cueAngleIO(ctx)
+	if not io then
+		notify("지원되지 않는 조준 상태", "게임의 기본 조준값을 읽지 못했어요")
+		return
+	end
+
+	cueMoving = true
+	local key = turnKey(ctx)
+	task.spawn(function()
+		local success, err = pcall(function()
+			local startAngle = io.get()
+			local delta = wrapAngle(shot.a - startAngle)
+			local duration = math.clamp(0.85 + math.abs(delta) / math.pi * 0.65, 0.85, 1.5)
+			local overshoot = math.rad(0.35) * (delta == 0 and 0 or math.sign(delta))
+			local started = os.clock()
+
+			while alive do
+				local fresh = context()
+				if not fresh or not fresh.mine or turnKey(fresh) ~= key then
+					return
+				end
+
+				local t = math.min(1, (os.clock() - started) / duration)
+				-- 급출발/급정지를 피하는 부드러운 감속 곡선 + 아주 작은 보정 움직임
+				local eased = t * t * (3 - 2 * t)
+				local wobble = overshoot * math.sin(math.pi * t) * (1 - t)
+				io.set(startAngle + delta * eased + wobble)
+
+				if t >= 1 then
+					break
+				end
+				RunService.RenderStepped:Wait()
+			end
+
+			local fresh = context()
+			if fresh and fresh.mine and turnKey(fresh) == key then
+				io.set(shot.a)
+			end
+		end)
+
+		cueMoving = false
+		if not success then
+			warn("[NeoheeAI] cue move error:", err)
+			notify("큐 이동 오류", "게임 조준값을 변경하지 못했어요")
+		elseif alive then
+			notify("큐 방향 설정 완료", "이제 파워를 직접 당기고 직접 쏘면 돼요")
+		end
+	end)
+end
+
 ---------------------------------------------------------------- 메인 루프 (표시)
 
 local lastDraw, lastDrawKey = 0, nil
@@ -1246,8 +1350,8 @@ local SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/d
 local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua"))()
 
 local Window = Fluent:CreateWindow({
-	Title = "당구 궤적 미리보기",
-	SubTitle = "4구 · 3구 · 8볼 궤적 미리보기",
+	Title = "당구 궤적 · 수동 큐 조준",
+	SubTitle = "추천 방향만 맞추고 샷은 직접 실행",
 	TabWidth = 150,
 	Size = UDim2.fromOffset(560, 460),
 	Acrylic = false,
@@ -1266,6 +1370,12 @@ local function bind(el, field)
 		lastDrawKey = nil
 	end)
 end
+
+Tabs.Preview:AddButton({
+	Title = "추천 방향으로 큐 움직이기",
+	Description = "큐 방향만 부드럽게 맞춥니다. 파워 조절과 샷은 직접 하세요",
+	Callback = moveCueToRecommendation,
+})
 
 bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "내 턴에 공 궤적 표시 (파란색 = 득점 가능 / 빨간색 = 득점 실패)", Default = Cfg.Preview }), "Preview")
 bind(Tabs.Preview:AddToggle("ShowAI", { Title = "AI 추천 궤적", Description = "득점 가능 궤적은 파란색, 실패 궤적은 빨간색으로 표시", Default = Cfg.ShowAI }), "ShowAI")
