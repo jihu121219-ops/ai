@@ -36,6 +36,7 @@ local P_AIM, P_BALLS, P_SPIN, P_SETSPIN = 5, 8, 9, 22
 local Cfg = {
 	Preview = true,
 	ShowAI = true,
+	CushionCount = 1, -- 4구 추천 샷의 목표 쿠션 수 (1 또는 2)
 	Position = true,
 	UseSpin = true,
 	CpuMs = 4, -- 낮은 프레임 부하 우선
@@ -267,7 +268,12 @@ local function simFour(st, phys, shot, trace, stage, balls)
 	end
 	local before = type(st.scores) == "table" and st.scores[st.turn] or 0
 	local after = type(m.scores) == "table" and m.scores[st.turn] or before
-	return { ok = ok, balls = m.balls, penalty = (after or 0) < (before or 0) }
+	return {
+		ok = ok,
+		balls = m.balls,
+		penalty = (after or 0) < (before or 0),
+		rails = (m.shot and tonumber(m.shot.rails)) or 0,
+	}
 end
 
 local function poolBalls(st)
@@ -481,7 +487,11 @@ local function solveFour(ctx, token, publish)
 	local stage = run and Stages.get(run.id) or nil
 	local function evalFn(shot)
 		local r = simFour(st, phys, shot, nil, stage)
-		return r and r.ok
+		if not r or not r.ok then
+			return false
+		end
+		-- 선택한 쿠션 수와 정확히 일치하는 득점 샷만 추천 후보로 사용
+		return r.trails == Cfg.CushionCount
 	end
 	budgetAt = os.clock()
 	local clusters = {}
@@ -1640,8 +1650,25 @@ local function bind(el, field)
 	end)
 end
 
-bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "내 턴에 공 궤적 표시 (파란색 = 득점 가능 / 빨간색 = 득점 실패)", Default = Cfg.Preview }), "Preview")
+bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "화면 궤적 표시 ON/OFF (OFF여도 자동 샷 계산과 실행은 유지)", Default = Cfg.Preview }), "Preview")
 bind(Tabs.Preview:AddToggle("ShowAI", { Title = "AI 추천 궤적", Description = "득점 가능 궤적은 파란색, 실패 궤적은 빨간색으로 표시", Default = Cfg.ShowAI }), "ShowAI")
+Tabs.Preview:AddDropdown("CushionCount", {
+	Title = "추천 쿠션数",
+	Description = "4구 추천 샷을 1쿠션 또는 2쿠션 득점 경로로 제한합니다",
+	Values = { "1쿠션", "2쿠션" },
+	Default = "1쿠션",
+	Callback = function(value)
+		Cfg.CushionCount = value == "2쿠션" and 2 or 1
+		-- 진행 중인 추천 계산을 취소하고 새 쿠션 조건으로 다시 계산
+		if slots.attack.running then
+			slots.attack.running.cancel = true
+		end
+		slots.attack.key, slots.attack.result, slots.attack.final, slots.attack.running = nil, nil, false, nil
+		autoFor = nil
+		lastDrawKey = nil
+		notify("쿠션 조건 변경", tostring(Cfg.CushionCount) .. "쿠션 경로로 다시 계산합니다")
+	end,
+})
 bind(Tabs.Settings:AddToggle("Natural", { Title = "자연스러운 샷 동작", Description = "큐 회전과 파워 당기기를 부드럽게 실행", Default = Cfg.Natural }), "Natural")
 bind(Tabs.Settings:AddSlider("Countdown", { Title = "샷 전 대기(초) - 기본 0초", Default = Cfg.Countdown, Min = 0, Max = 5, Rounding = 0 }), "Countdown")
 bind(Tabs.Settings:AddSlider("RotateTime", { Title = "큐 회전 시간 - 빠른 모드에서는 생략", Default = Cfg.RotateTime, Min = 0.2, Max = 2, Rounding = 1 }), "RotateTime")
