@@ -36,7 +36,7 @@ local P_AIM, P_BALLS, P_SPIN, P_SETSPIN = 5, 8, 9, 22
 local Cfg = {
 	Preview = true,
 	ShowAI = true,
-	CushionCount = 1, -- 4구 추천 샷의 목표 쿠션 수 (1 또는 2)
+	CushionCount = 0, -- 4구 추천 샷의 쿠션 수 (0=제한 없음, 1 또는 2)
 	Position = true,
 	UseSpin = true,
 	CpuMs = 4, -- 낮은 프레임 부하 우선
@@ -490,8 +490,8 @@ local function solveFour(ctx, token, publish)
 		if not r or not r.ok then
 			return false
 		end
-		-- 선택한 쿠션 수와 정확히 일치하는 득점 샷만 추천 후보로 사용
-		return r.trails == Cfg.CushionCount
+		-- 0이면 쿠션 수 제한 없이 득점 가능한 샷을 모두 후보로 사용
+		return Cfg.CushionCount == 0 or r.trails == Cfg.CushionCount
 	end
 	budgetAt = os.clock()
 	local clusters = {}
@@ -1653,12 +1653,12 @@ end
 bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "화면 궤적 표시 ON/OFF (OFF여도 자동 샷 계산과 실행은 유지)", Default = Cfg.Preview }), "Preview")
 bind(Tabs.Preview:AddToggle("ShowAI", { Title = "AI 추천 궤적", Description = "득점 가능 궤적은 파란색, 실패 궤적은 빨간색으로 표시", Default = Cfg.ShowAI }), "ShowAI")
 Tabs.Preview:AddDropdown("CushionCount", {
-	Title = "추천 쿠션数",
-	Description = "4구 추천 샷을 1쿠션 또는 2쿠션 득점 경로로 제한합니다",
-	Values = { "1쿠션", "2쿠션" },
-	Default = "1쿠션",
+	Title = "추천 쿠션 수",
+	Description = "1쿠션, 2쿠션 또는 쿠션 수 제한 없이 득점 경로를 찾습니다",
+	Values = { "상관없음", "1쿠션", "2쿠션" },
+	Default = "상관없음",
 	Callback = function(value)
-		Cfg.CushionCount = value == "2쿠션" and 2 or 1
+		Cfg.CushionCount = value == "1쿠션" and 1 or (value == "2쿠션" and 2 or 0)
 		-- 진행 중인 추천 계산을 취소하고 새 쿠션 조건으로 다시 계산
 		if slots.attack.running then
 			slots.attack.running.cancel = true
@@ -1666,7 +1666,8 @@ Tabs.Preview:AddDropdown("CushionCount", {
 		slots.attack.key, slots.attack.result, slots.attack.final, slots.attack.running = nil, nil, false, nil
 		autoFor = nil
 		lastDrawKey = nil
-		notify("쿠션 조건 변경", tostring(Cfg.CushionCount) .. "쿠션 경로로 다시 계산합니다")
+		local mode = Cfg.CushionCount == 0 and "쿠션 수 제한 없음" or (tostring(Cfg.CushionCount) .. "쿠션")
+		notify("쿠션 조건 변경", mode .. " 조건으로 다시 계산합니다")
 	end,
 })
 bind(Tabs.Settings:AddToggle("Natural", { Title = "자연스러운 샷 동작", Description = "큐 회전과 파워 당기기를 부드럽게 실행", Default = Cfg.Natural }), "Natural")
