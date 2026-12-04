@@ -40,10 +40,10 @@ local Cfg = {
 	UseSpin = true,
 	CpuMs = 4, -- 낮은 프레임 부하 우선
 	AutoPlay = false,
-	Natural = true,
-	Countdown = 2,
-	RotateTime = 0.75,
-	PullTime = 0.6,
+	Natural = false, -- 빠른 발사: 큐 애니메이션 생략
+	Countdown = 0, -- 카운트다운 생략
+	RotateTime = 0,
+	PullTime = 0,
 }
 
 local alive = true
@@ -1331,14 +1331,21 @@ local function aimIO(ctx)
 end
 
 local function autoPlayShot(ctx, shot)
-	if shooting or not shot then return end
+	if shooting or not shot then return false, false end
+	if type(shot.a) ~= "number" or type(shot.p) ~= "number"
+		or shot.a ~= shot.a or shot.p ~= shot.p
+		or math.abs(shot.a) == math.huge or math.abs(shot.p) == math.huge then
+		notify("오토플레이", "추천 샷 값이 올바르지 않아 실행을 중단했습니다.")
+		return false, false
+	end
 	shooting = true
 	local key = turnKey(ctx)
-	shotFor = key
+	local attempted = false
+	local firedOk = false
 	local ok, err = pcall(function()
 		local io = aimIO(ctx)
 		if not io then
-			notify("오토플레이", "현재 게임 조준 함수를 찾지 못해 샷을 실행하지 않았습니다.")
+			notify("오토플레이", "게임 기본 샷 함수를 확인하지 못해 실행을 중단했습니다.")
 			return
 		end
 		if shot.cue and io.place then io.place(shot.cue) end
@@ -1383,10 +1390,18 @@ local function autoPlayShot(ctx, shot)
 			io.pull(0)
 			return
 		end
+		-- 발사 직전에 턴/게임 상태를 다시 확인하고, 실제 발사 호출은 턴당 한 번만 수행
+		if not alive or not stillMine(key) then
+			io.pull(0)
+			return
+		end
+		attempted = true
+		shotFor = key -- 확인 응답이 불명확해도 중복 발사를 막음
 		local fired, fireErr = io.fire(shot)
-		if not fired then
+		firedOk = fired == true
+		if not firedOk then
 			warn("[NeoheeAI] native shot was not confirmed:", fireErr)
-			notify("오토플레이", "게임 기본 샷 함수가 샷을 확인하지 못했습니다.")
+			notify("오토플레이", "발사 응답을 확인하지 못했습니다. 중복 발사 방지를 위해 재시도하지 않습니다.")
 		end
 	end)
 	if not ok then
@@ -1394,29 +1409,44 @@ local function autoPlayShot(ctx, shot)
 		notify("오토플레이 오류", "샷 실행 중 오류가 발생했습니다.")
 	end
 	shooting = false
+	return firedOk, attempted
 end
 
 local function autoPlayTurn(ctx, key)
 	local slot = requestSolve(ctx, "attack")
 	while alive and autoPlayEnabled and slot.key == key and not slot.final do
-		if not stillMine(key) then return end
-		task.wait(0.12)
+		if not stillMine(key) then
+			if shotFor ~= key then autoFor = nil end
+			return
+		end
+		task.wait(0.04)
 	end
-	if not alive or not autoPlayEnabled or not stillMine(key) then return end
+	if not alive or not autoPlayEnabled or not stillMine(key) then
+		if shotFor ~= key then autoFor = nil end
+		return
+	end
 	if slot.final and slot.result and slot.result ~= false then
 		local fresh = stillMine(key)
 		if fresh then
-			autoPlayShot(fresh, slot.result)
+			local fired, attempted = autoPlayShot(fresh, slot.result)
+			if not fired and not attempted and alive and autoPlayEnabled and stillMine(key) then
+				-- 발사 호출 전 실패(함수 탐색/상태 변경 등)만 잠시 뒤 재계산
+				task.wait(0.5)
+				if slot.key == key then slot.key, slot.result, slot.final = nil, nil, false end
+				autoFor = nil
+			end
 		end
 	else
-		notify("오토플레이", "득점 추천 샷을 찾지 못해 이번 턴은 건너뜁니다.")
+		notify("오토플레이", "추천 샷을 찾지 못했습니다. 잠시 후 다시 계산합니다.")
+		task.wait(0.5)
+		if slot.key == key then slot.key, slot.result, slot.final = nil, nil, false end
+		autoFor = nil
 	end
 end
 
 -- K: 현재 턴 추천 방향으로 수동 조준
--- F: 자동 조준 모드 켜기/끄기
--- 참고: 이 파일에서 확인된 것은 조준값 변경과 로컬 시뮬레이션뿐입니다.
--- 실제 서버 샷 실행 방식은 확인되지 않아 F 모드는 자동 조준까지만 수행합니다.
+-- F: 추천 샷 계산 후 게임의 기본 shoot 함수를 호출하는 오토플레이 ON/OFF
+-- 서버 승인/네트워크 상태는 게임이 최종 결정하므로 발사 확인이 불명확하면 중복 실행하지 않습니다.
 track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if not alive or gameProcessed then
 		return
@@ -1429,6 +1459,7 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	elseif input.KeyCode == Enum.KeyCode.F then
 		autoPlayEnabled = not autoPlayEnabled
 		autoAimTurnKey = nil
+		autoFor = nil
 		notify(
 			autoPlayEnabled and "오토플레이 ON" or "오토플레이 OFF",
 			autoPlayEnabled
@@ -1513,7 +1544,7 @@ end))
 -- F 오토플레이: 내 턴마다 솔버 결과를 기다린 뒤 한 번만 샷 실행
 task.spawn(function()
 	while alive do
-		task.wait(0.2) -- 불필요한 매 프레임 검사 방지
+		task.wait(0.08) -- 턴 감지는 가볍게 유지하면서 반응 지연 감소
 		if not autoPlayEnabled or shooting then
 			continue
 		end
@@ -1526,6 +1557,8 @@ task.spawn(function()
 					local okTurn, errTurn = pcall(autoPlayTurn, ctx, key)
 					if not okTurn then
 						warn("[NeoheeAI] auto-play turn error:", errTurn)
+						task.wait(0.5)
+						if autoPlayEnabled and shotFor ~= key then autoFor = nil end
 					end
 				end)
 			end
@@ -1610,9 +1643,9 @@ end
 bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "내 턴에 공 궤적 표시 (파란색 = 득점 가능 / 빨간색 = 득점 실패)", Default = Cfg.Preview }), "Preview")
 bind(Tabs.Preview:AddToggle("ShowAI", { Title = "AI 추천 궤적", Description = "득점 가능 궤적은 파란색, 실패 궤적은 빨간색으로 표시", Default = Cfg.ShowAI }), "ShowAI")
 bind(Tabs.Settings:AddToggle("Natural", { Title = "자연스러운 샷 동작", Description = "큐 회전과 파워 당기기를 부드럽게 실행", Default = Cfg.Natural }), "Natural")
-bind(Tabs.Settings:AddSlider("Countdown", { Title = "샷 전 대기(초)", Default = Cfg.Countdown, Min = 0, Max = 5, Rounding = 0 }), "Countdown")
-bind(Tabs.Settings:AddSlider("RotateTime", { Title = "큐 회전 시간", Default = Cfg.RotateTime, Min = 0.2, Max = 2, Rounding = 1 }), "RotateTime")
-bind(Tabs.Settings:AddSlider("PullTime", { Title = "파워 당기는 시간", Default = Cfg.PullTime, Min = 0.2, Max = 2, Rounding = 1 }), "PullTime")
+bind(Tabs.Settings:AddSlider("Countdown", { Title = "샷 전 대기(초) - 기본 0초", Default = Cfg.Countdown, Min = 0, Max = 5, Rounding = 0 }), "Countdown")
+bind(Tabs.Settings:AddSlider("RotateTime", { Title = "큐 회전 시간 - 빠른 모드에서는 생략", Default = Cfg.RotateTime, Min = 0.2, Max = 2, Rounding = 1 }), "RotateTime")
+bind(Tabs.Settings:AddSlider("PullTime", { Title = "파워 당기는 시간 - 빠른 모드에서는 생략", Default = Cfg.PullTime, Min = 0.2, Max = 2, Rounding = 1 }), "PullTime")
 bind(Tabs.Settings:AddSlider("CpuMs", { Title = "계산 시간 분할(ms)", Description = "낮출수록 프레임 부담이 줄고 계산이 오래 걸립니다", Default = Cfg.CpuMs, Min = 2, Max = 15, Rounding = 0 }), "CpuMs")
 
 Tabs.Settings:AddButton({
