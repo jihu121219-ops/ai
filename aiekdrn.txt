@@ -1701,7 +1701,7 @@ end
 applyLavenderTheme()
 
 local Window = Arcane:Window({
-	Name = "네오히 당구 AI",
+	Name = "너희 당구장",
 	User = LP.Name,
 	Logo = "72939878637463",
 })
