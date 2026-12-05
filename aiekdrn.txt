@@ -1,8 +1,22 @@
+local Arcane
 local KEY = "__NeoheeBilliardsAI" 
 local genv = getgenv()
 if type(genv[KEY]) == "function" then
 	pcall(genv[KEY])
 end
+
+-- Arcane UI library (official repository source)
+local ARCANE_URL = "https://raw.githubusercontent.com/whosnetworph/Arcane/main/Arcane.lua"
+local arcaneOk
+arcaneOk, Arcane = pcall(function()
+	local source = game:HttpGet(ARCANE_URL)
+	local chunk = assert(loadstring(source))
+	return chunk()
+end)
+if not arcaneOk or type(Arcane) ~= "table" then
+	error("[NEOHEE] Arcane UI를 불러오지 못했습니다: " .. tostring(Arcane))
+end
+Arcane.MenuKeybind = tostring(Enum.KeyCode.RightControl)
 
 local function svc(name)
 	local s = game:GetService(name)
@@ -50,7 +64,6 @@ local Cfg = {
 local alive = true
 local cleaned = false
 local conns = {}
-local Fluent
 
 local function track(c)
 	conns[#conns + 1] = c
@@ -61,9 +74,18 @@ local function rand(a, b)
 	return a + math.random() * (b - a)
 end
 
-local function notify(title, content)
-	if Fluent then
-		pcall(Fluent.Notify, Fluent, { Title = title, Content = content, Duration = 4 })
+local function notify(title, message)
+	if Arcane and Arcane.Notification then
+		pcall(function()
+			Arcane:Notification({
+				Name = tostring(title),
+				Description = tostring(message),
+				Duration = 3.5,
+				Icon = "check"
+			})
+		end)
+	else
+		warn("[NEO] " .. tostring(title) .. ": " .. tostring(message))
 	end
 end
 
@@ -1145,7 +1167,9 @@ end
 
 local cueMoving = false
 local autoPlayEnabled = false
+local autoPlayControl = nil
 local autoAimTurnKey = nil
+local menuKeyCapturing = false
 
 local function cueAngleIO(ctx)
 	if ctx.kind == "four" and four.native then
@@ -1464,18 +1488,21 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if UserInputService:GetFocusedTextBox() then
 		return
 	end
+	if menuKeyCapturing then
+		return
+	end
 	if input.KeyCode == Enum.KeyCode.K then
 		moveCueToRecommendation()
 	elseif input.KeyCode == Enum.KeyCode.F then
 		autoPlayEnabled = not autoPlayEnabled
 		autoAimTurnKey = nil
 		autoFor = nil
-		notify(
-			autoPlayEnabled and "오토플레이 ON" or "오토플레이 OFF",
-			autoPlayEnabled
-				and "내 턴에 추천 샷을 계산하고 큐 조준·당점·파워·샷까지 자동 실행합니다."
-				or "자동 플레이를 중지했습니다."
-		)
+		if autoPlayControl then
+			autoPlayControl:Set(autoPlayEnabled)
+		else
+			notify(autoPlayEnabled and "오토플레이 ON" or "오토플레이 OFF",
+				autoPlayEnabled and "추천 샷 자동 실행을 시작합니다." or "자동 플레이를 중지했습니다.")
+		end
 	end
 end))
 
@@ -1611,97 +1638,228 @@ local function cleanup()
 			end)
 		end
 	end
-	if Fluent then
-		pcall(function()
-			Fluent:Destroy()
-		end)
-	end
+	pcall(function()
+		if Arcane and Arcane.Unload then Arcane:Unload() end
+	end)
 	if genv[KEY] == cleanup then
 		genv[KEY] = nil
 	end
 end
 genv[KEY] = cleanup
 
----------------------------------------------------------------- UI (Fluent)
+-------------------------------------------------------------------------------------------------------
+-------------------------------------------------------------------------------------------------------
+-- ARCANE 당구 컨트롤 패널
+-- 한국어 UI + 테마 선택
+-------------------------------------------------------------------------------------------------------
 
-Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
-local SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua"))()
-local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua"))()
-
-local Window = Fluent:CreateWindow({
-	Title = "당구 궤적 · 자동 큐 조준",
-	SubTitle = "F 오토플레이 · K 추천 방향 조준",
-	TabWidth = 150,
-	Size = UDim2.fromOffset(560, 460),
-	Acrylic = false,
-	Theme = "Dark",
-	MinimizeKey = Enum.KeyCode.RightControl,
-})
-
-local Tabs = {
-	Preview = Window:AddTab({ Title = "궤적", Icon = "eye" }),
-	Settings = Window:AddTab({ Title = "설정", Icon = "settings" }),
-}
-
-local function bind(el, field)
-	el:OnChanged(function(v)
-		Cfg[field] = v
-		lastDrawKey = nil
-	end)
+-- 기본 테마: 짙은 보라색에서 라벤더로 자연스럽게 밝아지는 색상 단계
+local function applyLavenderTheme()
+	local palette = {
+		Background = Color3.fromRGB(24, 13, 42),
+		Topbar = Color3.fromRGB(39, 22, 64),
+		Section = Color3.fromRGB(54, 34, 82),
+		Element = Color3.fromRGB(73, 49, 105),
+		Accent = Color3.fromRGB(190, 135, 255),
+		Text = Color3.fromRGB(248, 242, 255),
+		DimText = Color3.fromRGB(185, 163, 210),
+		Border = Color3.fromRGB(105, 76, 137),
+	}
+	for key, color in pairs(palette) do
+		Arcane:ChangeTheme(key, color)
+	end
 end
 
-bind(Tabs.Preview:AddToggle("Preview", { Title = "궤적 표시", Description = "화면 궤적 표시 ON/OFF (OFF여도 자동 샷 계산과 실행은 유지)", Default = Cfg.Preview }), "Preview")
-bind(Tabs.Preview:AddToggle("ShowAI", { Title = "AI 추천 궤적", Description = "득점 가능 궤적은 파란색, 실패 궤적은 빨간색으로 표시", Default = Cfg.ShowAI }), "ShowAI")
-Tabs.Preview:AddDropdown("CushionCount", {
-	Title = "추천 쿠션 수",
-	Description = "1쿠션, 2쿠션 또는 쿠션 수 제한 없이 득점 경로를 찾습니다",
-	Values = { "상관없음", "1쿠션", "2쿠션" },
-	Default = "상관없음",
+local function applyThemeChoice(choice)
+	if choice == "라벤더 그라데이션" then
+		applyLavenderTheme()
+	elseif choice == "아쿠아 블루" then
+		local p = {Background=Color3.fromRGB(12,24,39), Topbar=Color3.fromRGB(18,39,59), Section=Color3.fromRGB(25,57,79), Element=Color3.fromRGB(35,78,105), Accent=Color3.fromRGB(100,210,255), Text=Color3.fromRGB(239,250,255), DimText=Color3.fromRGB(145,190,210), Border=Color3.fromRGB(54,105,132)}
+		for k,v in pairs(p) do Arcane:ChangeTheme(k,v) end
+	elseif choice == "로즈 핑크" then
+		local p = {Background=Color3.fromRGB(39,17,31), Topbar=Color3.fromRGB(61,25,48), Section=Color3.fromRGB(83,36,63), Element=Color3.fromRGB(108,50,79), Accent=Color3.fromRGB(255,145,194), Text=Color3.fromRGB(255,242,248), DimText=Color3.fromRGB(208,160,183), Border=Color3.fromRGB(139,76,108)}
+		for k,v in pairs(p) do Arcane:ChangeTheme(k,v) end
+	elseif choice == "민트 그린" then
+		local p = {Background=Color3.fromRGB(13,31,27), Topbar=Color3.fromRGB(20,48,41), Section=Color3.fromRGB(27,66,55), Element=Color3.fromRGB(38,86,70), Accent=Color3.fromRGB(117,235,190), Text=Color3.fromRGB(239,255,248), DimText=Color3.fromRGB(155,204,181), Border=Color3.fromRGB(62,123,98)}
+		for k,v in pairs(p) do Arcane:ChangeTheme(k,v) end
+	elseif choice == "다크" then
+		Arcane:SetTheme("Dark")
+	elseif choice == "라이트" then
+		Arcane:SetTheme("Light")
+	elseif choice == "오션" then
+		Arcane:SetTheme("Ocean")
+	elseif choice == "크림슨" then
+		Arcane:SetTheme("Crimson")
+	elseif choice == "에메랄드" then
+		Arcane:SetTheme("Emerald")
+	elseif choice == "자수정" then
+		Arcane:SetTheme("Amethyst")
+	end
+end
+
+-- 스크립트가 열리면 보라색 그라데이션을 기본으로 사용
+applyLavenderTheme()
+
+local Window = Arcane:Window({
+	Name = "네오히 당구 AI",
+	User = LP.Name,
+	Logo = "72939878637463",
+})
+
+local MainPage = Window:Page({Name = "자동 플레이", Icon = "crosshair"})
+local TrajectoryPage = Window:Page({Name = "궤적 설정", Icon = "route"})
+local PlayPage = Window:Page({Name = "샷 설정", Icon = "zap"})
+local SettingsPage = Window:Page({Name = "환경 설정", Icon = "settings"})
+
+local MainSub = MainPage:SubPage({Name = "자동화", Icon = "target"})
+local TrajectorySub = TrajectoryPage:SubPage({Name = "경로 안내", Icon = "waypoints"})
+local PlaySub = PlayPage:SubPage({Name = "샷 세부 설정", Icon = "circle-dot"})
+local SettingsSub = SettingsPage:SubPage({Name = "개인 설정", Icon = "sliders-horizontal"})
+
+local MainLeft = MainSub:Section({Name = "자동 플레이", Side = 1})
+local MainRight = MainSub:Section({Name = "빠른 실행", Side = 2})
+local TrajectoryLeft = TrajectorySub:Section({Name = "궤적 표시", Side = 1})
+local TrajectoryRight = TrajectorySub:Section({Name = "쿠션 규칙", Side = 2})
+local PlayLeft = PlaySub:Section({Name = "샷 타이밍", Side = 1})
+local PlayRight = PlaySub:Section({Name = "계산 성능", Side = 2})
+local SettingsLeft = SettingsSub:Section({Name = "메뉴 단축키", Side = 1})
+local SettingsRight = SettingsSub:Section({Name = "색상 및 테마", Side = 2})
+local SettingsExtra = SettingsSub:Section({Name = "스크립트 관리", Side = 1})
+
+autoPlayControl = MainLeft:Toggle({
+	Name = "F 키 자동 플레이",
+	Default = autoPlayEnabled,
+	Callback = function(state)
+		autoPlayEnabled = state
+		autoAimTurnKey = nil
+		autoFor = nil
+		notify(state and "자동 플레이 켜짐" or "자동 플레이 꺼짐",
+			state and "추천 샷을 계산해 내 차례에 자동으로 실행합니다." or "자동 플레이를 중지했습니다.")
+	end
+})
+MainLeft:Button({Name = "F 키: 자동 플레이 / K 키: 추천 조준", Callback = function()
+	notify("단축키 안내", "F 키는 자동 플레이, K 키는 추천 방향 조준입니다.")
+end})
+MainRight:Button({Name = "추천 방향으로 큐 조준 (K)", Callback = moveCueToRecommendation})
+MainRight:Button({
+	Name = "현재 당구대 다시 분석",
+	Callback = function()
+		autoFor = nil
+		autoAimTurnKey = nil
+		for _, slot in pairs(slots) do
+			if slot.running then slot.running.cancel = true end
+			slot.key, slot.result, slot.final, slot.running = nil, nil, false, nil
+		end
+		notify("AI 분석", "현재 당구대 상태를 기준으로 다시 계산합니다.")
+	end
+})
+
+TrajectoryLeft:Toggle({
+	Name = "공 이동 궤적 표시",
+	Default = Cfg.Preview,
+	Callback = function(state)
+		Cfg.Preview = state
+		lastDrawKey = nil
+		if not state then hideGhost() end
+	end
+})
+TrajectoryLeft:Toggle({Name = "AI 추천 경로 표시", Default = Cfg.ShowAI,
+	Callback = function(state) Cfg.ShowAI = state; lastDrawKey = nil end})
+TrajectoryLeft:Toggle({Name = "위치 보정 사용", Default = Cfg.Position,
+	Callback = function(state) Cfg.Position = state; autoFor = nil; lastDrawKey = nil end})
+TrajectoryLeft:Toggle({Name = "회전(스핀) 계산 사용", Default = Cfg.UseSpin,
+	Callback = function(state) Cfg.UseSpin = state; autoFor = nil; lastDrawKey = nil end})
+TrajectoryRight:Dropdown({
+	Name = "추천 쿠션 개수",
+	Items = {"제한 없음", "1쿠션", "2쿠션"},
+	Default = "제한 없음",
 	Callback = function(value)
 		Cfg.CushionCount = value == "1쿠션" and 1 or (value == "2쿠션" and 2 or 0)
-		-- 진행 중인 추천 계산을 취소하고 새 쿠션 조건으로 다시 계산
-		if slots.attack.running then
-			slots.attack.running.cancel = true
-		end
+		if slots.attack.running then slots.attack.running.cancel = true end
 		slots.attack.key, slots.attack.result, slots.attack.final, slots.attack.running = nil, nil, false, nil
 		autoFor = nil
 		lastDrawKey = nil
-		local mode = Cfg.CushionCount == 0 and "쿠션 수 제한 없음" or (tostring(Cfg.CushionCount) .. "쿠션")
-		notify("쿠션 조건 변경", mode .. " 조건으로 다시 계산합니다")
-	end,
-})
-bind(Tabs.Settings:AddToggle("Natural", { Title = "자연스러운 샷 동작", Description = "큐 회전과 파워 당기기를 부드럽게 실행", Default = Cfg.Natural }), "Natural")
-bind(Tabs.Settings:AddSlider("Countdown", { Title = "샷 전 대기(초) - 기본 0초", Default = Cfg.Countdown, Min = 0, Max = 5, Rounding = 0 }), "Countdown")
-bind(Tabs.Settings:AddSlider("RotateTime", { Title = "큐 회전 시간 - 빠른 모드에서는 생략", Default = Cfg.RotateTime, Min = 0.2, Max = 2, Rounding = 1 }), "RotateTime")
-bind(Tabs.Settings:AddSlider("PullTime", { Title = "파워 당기는 시간 - 빠른 모드에서는 생략", Default = Cfg.PullTime, Min = 0.2, Max = 2, Rounding = 1 }), "PullTime")
-bind(Tabs.Settings:AddSlider("CpuMs", { Title = "계산 시간 분할(ms)", Description = "낮출수록 프레임 부담이 줄고 계산이 오래 걸립니다", Default = Cfg.CpuMs, Min = 2, Max = 15, Rounding = 0 }), "CpuMs")
-
-Tabs.Settings:AddButton({
-	Title = "스크립트 종료",
-	Description = "궤적 표시와 계산을 종료합니다",
-	Callback = cleanup,
-})
-
-SaveManager:SetLibrary(Fluent)
-InterfaceManager:SetLibrary(Fluent)
-SaveManager:IgnoreThemeSettings()
-SaveManager:SetIgnoreIndexes({})
-InterfaceManager:SetFolder("NeoheeAI")
-SaveManager:SetFolder("NeoheeAI/billiards")
-InterfaceManager:BuildInterfaceSection(Tabs.Settings)
-SaveManager:BuildConfigSection(Tabs.Settings)
-
-Window:SelectTab(1)
-SaveManager:LoadAutoloadConfig()
-
-task.spawn(function()
-	while alive do
-		task.wait(1)
-		if Fluent.Unloaded then
-			cleanup()
-			break
-		end
+		notify("쿠션 규칙 변경", value .. " 조건으로 다시 계산합니다.")
 	end
-end)
+})
+TrajectoryRight:Button({Name = "쿠션 제한 없음 안내", Callback = function()
+	notify("쿠션 규칙", "제한 없음은 가능한 쿠션 경로를 모두 탐색합니다.")
+end})
 
-notify("당구 AI", "F 오토플레이 ON/OFF · K 추천 방향 조준 · RightCtrl 메뉴")
+PlayLeft:Toggle({Name = "자연스러운 큐 동작", Default = Cfg.Natural,
+	Callback = function(state) Cfg.Natural = state end})
+PlayLeft:Slider({Name = "샷 카운트다운", Min = 0, Max = 5, Default = Cfg.Countdown, Decimals = 1, Suffix = "초",
+	Callback = function(value) Cfg.Countdown = value end})
+PlayLeft:Slider({Name = "큐 회전 시간", Min = 0, Max = 2, Default = Cfg.RotateTime, Decimals = 1, Suffix = "초",
+	Callback = function(value) Cfg.RotateTime = value end})
+PlayLeft:Slider({Name = "파워 당기기 시간", Min = 0, Max = 2, Default = Cfg.PullTime, Decimals = 1, Suffix = "초",
+	Callback = function(value) Cfg.PullTime = value end})
+PlayRight:Slider({Name = "AI 계산 시간 분할", Min = 2, Max = 15, Default = Cfg.CpuMs, Decimals = 1, Suffix = "ms",
+	Callback = function(value) Cfg.CpuMs = value; autoFor = nil end})
+PlayRight:Button({Name = "성능 설정 안내", Callback = function()
+	notify("계산 성능", "시간 분할을 낮추면 프레임 부담이 줄 수 있지만 계산 시간이 길어질 수 있습니다.")
+end})
+
+local menuKeyCaptureConnection
+local menuKeyButton
+local function beginMenuKeyCapture()
+	if menuKeyCaptureConnection then
+		menuKeyCaptureConnection:Disconnect()
+		menuKeyCaptureConnection = nil
+	end
+	menuKeyCapturing = true
+	if menuKeyButton and menuKeyButton.SetText then
+		menuKeyButton:SetText("아무 키나 눌러주세요...")
+	end
+	notify("메뉴 단축키 변경", "메뉴를 열고 닫을 키를 눌러주세요. ESC 키는 취소입니다.")
+	menuKeyCaptureConnection = UserInputService.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.Keyboard or input.KeyCode == Enum.KeyCode.Unknown then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.Escape then
+			menuKeyCapturing = false
+			if menuKeyCaptureConnection then menuKeyCaptureConnection:Disconnect(); menuKeyCaptureConnection = nil end
+			if menuKeyButton and menuKeyButton.SetText then menuKeyButton:SetText("메뉴 단축키 변경") end
+			notify("단축키 변경 취소", "기존 단축키를 유지합니다.")
+			return
+		end
+		local picked = input.KeyCode
+		Arcane.MenuKeybind = tostring(picked)
+		menuKeyCapturing = false
+		if menuKeyCaptureConnection then menuKeyCaptureConnection:Disconnect(); menuKeyCaptureConnection = nil end
+		if menuKeyButton and menuKeyButton.SetText then menuKeyButton:SetText("현재 메뉴 키: " .. picked.Name) end
+		notify("단축키 변경 완료", picked.Name .. " 키로 메뉴를 열고 닫습니다.")
+	end)
+	track(menuKeyCaptureConnection)
+end
+menuKeyButton = SettingsLeft:Button({
+	Name = "메뉴 단축키 변경",
+	Callback = beginMenuKeyCapture
+})
+SettingsLeft:Button({Name = "현재 메뉴 단축키 확인", Callback = function()
+	local current = tostring(Arcane.MenuKeybind):gsub("Enum.KeyCode.", "")
+	notify("현재 메뉴 단축키", current)
+end})
+
+SettingsRight:Dropdown({
+	Name = "UI 색상 테마 선택",
+	Items = {"라벤더 그라데이션", "아쿠아 블루", "로즈 핑크", "민트 그린", "다크", "라이트", "오션", "크림슨", "에메랄드", "자수정"},
+	Default = "라벤더 그라데이션",
+	Callback = function(choice)
+		applyThemeChoice(choice)
+		notify("테마 변경 완료", choice .. " 테마를 적용했습니다.")
+	end
+})
+SettingsRight:Button({Name = "보라색 그라데이션 적용", Callback = function()
+	applyLavenderTheme()
+	notify("테마 변경 완료", "짙은 보라색에서 연한 라벤더로 이어지는 테마를 적용했습니다.")
+end})
+SettingsExtra:Button({Name = "스크립트 종료", Callback = cleanup})
+SettingsExtra:Button({Name = "자동 플레이 중지", Callback = function()
+	autoPlayEnabled = false
+	autoFor = nil
+	if autoPlayControl then autoPlayControl:Set(false) end
+	hideGhost()
+	notify("자동 플레이", "자동 플레이를 중지했습니다.")
+end})
+notify("너희 당구장", "한국어 스크립트가 준비되었습니다. RightControl로 메뉴를 열고 닫을 수 있습니다.")
